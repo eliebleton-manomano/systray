@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -26,7 +27,21 @@ import (
 const (
 	path     = "/StatusNotifierItem"
 	menuPath = "/StatusNotifierItem/menu"
+
+	watcherName = "org.kde.StatusNotifierWatcher"
+	watcherPath = "/StatusNotifierWatcher"
 )
+
+// registerBackoff is how long to wait before each retry of a failed
+// registration. A watcher can own the bus name a short moment before it has
+// exported its object, so a single attempt loses that race.
+var registerBackoff = []time.Duration{
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	400 * time.Millisecond,
+	800 * time.Millisecond,
+	1600 * time.Millisecond,
+}
 
 var (
 	// to signal quitting the internal main loop
@@ -261,19 +276,80 @@ func nativeStart() {
 	go stayRegistered()
 }
 
-func register() bool {
-	obj := instance.conn.Object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
-	call := obj.Call("org.kde.StatusNotifierWatcher.RegisterStatusNotifierItem", 0, path)
-	if call.Err != nil {
-		log.Printf("systray error: failed to register: %v\n", call.Err)
-		return false
+// register makes a single attempt to register our item with the watcher.
+func register() error {
+	obj := instance.conn.Object(watcherName, watcherPath)
+	return obj.Call(watcherName+".RegisterStatusNotifierItem", 0, path).Err
+}
+
+// registerWithRetry registers our item, retrying with backoff so that a
+// watcher which owns the bus name but has not exported its object yet is not
+// missed. A name with no owner at all is nothing to wait for, so that case
+// fails after the first attempt.
+func registerWithRetry() bool {
+	err := register()
+	if err == nil {
+		return true
 	}
 
-	return true
+	if nameHasOwner(watcherName) {
+		for _, wait := range registerBackoff {
+			select {
+			case <-time.After(wait):
+			case <-quitChan:
+				return false
+			}
+
+			if err = register(); err == nil {
+				return true
+			}
+		}
+	}
+
+	log.Printf("systray error: failed to register: %v\n", err)
+	return false
+}
+
+// nameHasOwner reports whether name is currently owned on the bus.
+func nameHasOwner(name string) bool {
+	var owned bool
+	if err := instance.conn.BusObject().Call(
+		"org.freedesktop.DBus.NameHasOwner", 0, name).Store(&owned); err != nil {
+		return false
+	}
+	return owned
+}
+
+// watcherOwnerChanged reports whether sig means the watcher was replaced and
+// our item has to be registered again, and whether the signal loop must stop.
+//
+// Every signal the connection receives arrives on the same channel, not only
+// the NameOwnerChanged ones we asked for: the bus delivers NameAcquired and
+// NameLost unsolicited, with a single-argument body, and anything else sharing
+// the connection adds signals of its own. Those must be skipped rather than
+// taken as a reason to stop watching, or one of them ends re-registration for
+// the lifetime of the process.
+func watcherOwnerChanged(sig *dbus.Signal) (reregister, stop bool) {
+	if sig == nil {
+		// The channel is closed only once the connection is gone.
+		return false, true
+	}
+
+	if sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) < 3 {
+		return false, false
+	}
+
+	// sig.Body has the args, which are [name old_owner new_owner]
+	if name, ok := sig.Body[0].(string); !ok || name != watcherName {
+		return false, false
+	}
+	newOwner, ok := sig.Body[2].(string)
+
+	return ok && newOwner != "", false
 }
 
 func stayRegistered() {
-	register()
+	registerWithRetry()
 
 	conn := instance.conn
 	if err := conn.AddMatchSignal(
@@ -281,7 +357,7 @@ func stayRegistered() {
 		dbus.WithMatchInterface("org.freedesktop.DBus"),
 		dbus.WithMatchSender("org.freedesktop.DBus"),
 		dbus.WithMatchMember("NameOwnerChanged"),
-		dbus.WithMatchArg(0, "org.kde.StatusNotifierWatcher"),
+		dbus.WithMatchArg(0, watcherName),
 	); err != nil {
 		log.Printf("systray error: failed to register signal matching: %v\n", err)
 		// If we can't monitor signals, there is no point in
@@ -296,15 +372,17 @@ func stayRegistered() {
 	for {
 		select {
 		case sig := <-sc:
-			if sig == nil {
-				return // We get a nil signal when closing the window.
-			} else if len(sig.Body) < 3 {
-				return // malformed signal?
+			reregister, stop := watcherOwnerChanged(sig)
+			if stop {
+				select {
+				case <-quitChan: // an ordinary shutdown
+				default:
+					log.Println("systray error: DBus connection lost, no longer watching for watcher restarts")
+				}
+				return
 			}
-
-			// sig.Body has the args, which are [name old_owner new_owner]
-			if s, ok := sig.Body[2].(string); ok && s != "" {
-				register()
+			if reregister {
+				registerWithRetry()
 			}
 		case <-quitChan:
 			return
