@@ -272,6 +272,34 @@ func register() bool {
 	return true
 }
 
+// watcherOwnerChanged reports whether sig means the watcher was replaced and
+// our item has to be registered again, and whether the signal loop must stop.
+//
+// Every signal the connection receives arrives on the same channel, not only
+// the NameOwnerChanged ones we asked for: the bus delivers NameAcquired and
+// NameLost unsolicited, with a single-argument body, and anything else sharing
+// the connection adds signals of its own. Those must be skipped rather than
+// taken as a reason to stop watching, or one of them ends re-registration for
+// the lifetime of the process.
+func watcherOwnerChanged(sig *dbus.Signal) (reregister, stop bool) {
+	if sig == nil {
+		// The channel is closed only once the connection is gone.
+		return false, true
+	}
+
+	if sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) < 3 {
+		return false, false
+	}
+
+	// sig.Body has the args, which are [name old_owner new_owner]
+	if name, ok := sig.Body[0].(string); !ok || name != "org.kde.StatusNotifierWatcher" {
+		return false, false
+	}
+	newOwner, ok := sig.Body[2].(string)
+
+	return ok && newOwner != "", false
+}
+
 func stayRegistered() {
 	register()
 
@@ -296,14 +324,16 @@ func stayRegistered() {
 	for {
 		select {
 		case sig := <-sc:
-			if sig == nil {
-				return // We get a nil signal when closing the window.
-			} else if len(sig.Body) < 3 {
-				return // malformed signal?
+			reregister, stop := watcherOwnerChanged(sig)
+			if stop {
+				select {
+				case <-quitChan: // an ordinary shutdown
+				default:
+					log.Println("systray error: DBus connection lost, no longer watching for watcher restarts")
+				}
+				return
 			}
-
-			// sig.Body has the args, which are [name old_owner new_owner]
-			if s, ok := sig.Body[2].(string); ok && s != "" {
+			if reregister {
 				register()
 			}
 		case <-quitChan:
